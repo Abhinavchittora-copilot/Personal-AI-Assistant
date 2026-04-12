@@ -1,0 +1,11 @@
+python-telegram-bot>=21.0
+google-genai>=1.0
+apscheduler>=3.10
+python-dotenv>=1.0
+loguru>=0.7
+starlette>=0.40
+uvicorn>=0.30
+google-cloud-storage>=2.18
+pydub>=0.25
+httpx>=0.27
+static-ffmpeg>=2.7
