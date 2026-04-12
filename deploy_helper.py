@@ -20,7 +20,9 @@ def deploy():
         f"GEMINI_PRO_MODEL={pro_model},"
         f"GCS_BUCKET={gcs_bucket},"
         f"BRAIN_DIR=./Gemini_Brain,"
-        f"BOT_MODE=webhook"
+        f"BOT_MODE=webhook,"
+        f"CALENDAR_ENABLED=true,"
+        f"CALENDAR_ID=primary"
     )
     
     gcloud = os.getenv("GCLOUD_PATH", "gcloud")

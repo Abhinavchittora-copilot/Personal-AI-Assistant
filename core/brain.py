@@ -117,9 +117,10 @@ class Brain:
 
         return "\n\n---\n\n".join(crm_parts)
 
-    async def load_full_context(self, user_message: str = "") -> str:
+    async def load_full_context(self, user_message: str = "", calendar_context: str = "") -> str:
         """
         Load an optimized version of the brain — all files read in parallel.
+        Optionally includes calendar context if provided.
         """
         loop = asyncio.get_event_loop()
 
@@ -145,6 +146,9 @@ class Brain:
             f"## CLIENT CRM\n{crm}",
             f"## RECENT MEMORY\n{memory}",
         ]
+
+        if calendar_context:
+            sections.append(calendar_context)
 
         full_ctx = "\n\n" + "=" * 60 + "\n\n".join(sections)
         logger.info(f"📊 Context Size: {len(full_ctx)} chars")

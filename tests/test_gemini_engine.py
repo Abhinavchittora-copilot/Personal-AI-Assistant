@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from config import Config
 from core.gemini_engine import GeminiEngine
 
 
@@ -19,8 +20,10 @@ def engine(mock_gemini_client):
 
 class TestModelSelection:
     def test_flash_for_simple_messages(self, engine):
-        assert engine._pick_model("hello") == "gemini-2.0-flash"
-        assert engine._pick_model("what's on my plate?") == "gemini-2.0-flash"
+        # Default flash model from config (gemma-4-31b-it or gemini-2.0-flash)
+        flash = Config.GEMINI_FLASH_MODEL
+        assert engine._pick_model("hello") == flash
+        assert engine._pick_model("what's on my plate?") == flash
 
     def test_pro_for_content_tasks(self, engine):
         model = engine._pick_model("draft a LinkedIn post about AI")

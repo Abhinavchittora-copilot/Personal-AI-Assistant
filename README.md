@@ -39,7 +39,9 @@ A **single-user Telegram bot** that replaces scattered to-do apps, CRM tools, an
 - **Captures tasks** automatically from conversation, infers priority and tags
 - **Manages a personal CRM** — logs client interactions, preps you before meetings
 - **Drafts LinkedIn posts** following a custom content protocol
-- **Sends morning briefings** (what's due, what's overdue, meeting prep)
+- **Google Calendar integration** — reads, creates, deletes, and updates events via natural language
+- **Sends morning briefings** (what's due, what's overdue, calendar events, meeting prep)
+- **Meeting prep alerts** — 30 min before any meeting, sends CRM-backed talking points
 - **Runs evening reviews** (day summary, inbox processing prompts)
 - **Processes voice notes** — send audio, get structured responses
 - **Self-improves** — updates its own behavior rules when you give feedback
@@ -133,10 +135,20 @@ Just talk. No commands needed for basic operations.
 Send a voice message → Agent transcribes, processes, and responds. Audio is converted to MP3 in a non-blocking thread so the bot stays responsive.
 
 ### ⏰ Proactive Behaviors
-- **Morning briefing (8 AM):** Today's tasks, overdue items, meeting prep
+- **Morning briefing (8 AM):** Today's tasks, overdue items, calendar events, meeting prep
+- **Meeting prep (30 min before):** Auto-sends CRM-backed talking points before any calendar meeting
 - **Evening review (9 PM):** Day summary, inbox processing prompts
 - **Overdue check (9:30 AM):** Gentle nudge about missed deadlines
 - **Weekly review (Monday 9 AM):** Full week analysis + next week priorities
+
+### 📅 Google Calendar Integration
+Full read/write access to your Google Calendar:
+- **Read:** Today + this week's events included in every conversation context
+- **Create:** *"Meeting with Karthik tomorrow at 3 PM"* → Creates calendar event with notification + task
+- **Delete:** *"Delete the standup from my calendar"* → Removes event by ID
+- **Update:** *"Move my 3 PM meeting to 5 PM"* → Reschedules event
+- **Meeting prep:** 30 min before any meeting, sends talking points from CRM data
+- **`/calendar` command:** View this week's events
 
 ### 🧠 Self-Improvement
 Tell the agent *"Stop using the word 'delighted'"* and it permanently updates its own `SOUL.md`, adding the constraint. It remembers preferences across conversations.
@@ -164,12 +176,12 @@ Tell the agent *"Stop using the word 'delighted'"* and it permanently updates it
 ```
 1. User sends message on Telegram
 2. Telegram forwards to Cloud Run webhook
-3. Agent loads SOUL.md (system prompt) + all brain files in parallel
-4. Builds prompt: system instruction + full context + user message
+3. Agent loads SOUL.md + all brain files + calendar events in parallel
+4. Builds prompt: system instruction + full context + calendar + user message
 5. Streams response from Gemini (with model fallback chain)
 6. Displays response progressively in Telegram (0.6s throttle)
-7. Parses response for <<<FILE_UPDATE>>> blocks
-8. Applies file updates to GCS (invisible to user)
+7. Parses response for <<<FILE_UPDATE>>>, <<<CALENDAR_EVENT>>>, <<<CALENDAR_DELETE>>> blocks
+8. Applies file updates to GCS + calendar actions to Google Calendar (invisible to user)
 9. Logs interaction to MEMORY.md
 ```
 
@@ -225,7 +237,21 @@ cp .env.example .env
 
 Edit `Gemini_Brain/USER_CONTEXT.md` with your info and `Gemini_Brain/SOUL.md` to customize the agent's personality and rules.
 
-### 4. Run Locally
+### 4. (Optional) Enable Google Calendar
+
+```bash
+# 1. Enable Calendar API in Google Cloud Console
+# 2. Create OAuth 2.0 Client ID (Desktop app)
+# 3. Download JSON → save as credentials.json in project root
+# 4. Add to .env:
+#   CALENDAR_ENABLED=true
+#   CALENDAR_ID=primary
+# 5. Run once to authenticate (opens browser):
+python -c "from core.calendar import CalendarClient; c = CalendarClient(); c.service"
+# This creates token.pickle (auto-refreshes, persists in GCS for Cloud Run)
+```
+
+### 5. Run Locally
 
 ```bash
 python agent.py
@@ -286,6 +312,10 @@ python set_webhook.py
 | `GCP_PROJECT_ID` | Cloud | Google Cloud project ID |
 | `CLOUD_RUN_URL` | Cloud | Your Cloud Run service URL |
 | `WEBHOOK_SECRET` | | Telegram webhook secret token |
+| `CALENDAR_ENABLED` | | `true` to enable Google Calendar (default: `false`) |
+| `CALENDAR_ID` | | Calendar ID, usually `primary` |
+| `GOOGLE_CREDENTIALS_FILE` | | Path to OAuth credentials JSON (default: `./credentials.json`) |
+| `MEETING_PREP_MINUTES` | | Minutes before meeting to send prep (default: `30`) |
 
 ---
 
@@ -298,9 +328,10 @@ python set_webhook.py
 ├── scheduler.py             # Scheduled jobs (morning briefing, evening review)
 ├── core/
 │   ├── brain.py             # Brain file I/O (local + async parallel loading)
+│   ├── calendar.py          # Google Calendar API (read/write/delete/update + GCS token)
 │   ├── gemini_engine.py     # Gemini API wrapper (model selection, fallback chain)
 │   ├── handlers.py          # Telegram message/voice/command handlers
-│   └── parser.py            # Response parser (extracts FILE_UPDATE blocks)
+│   └── parser.py            # Response parser (FILE_UPDATE, CALENDAR_EVENT/DELETE/UPDATE)
 ├── tests/
 │   ├── test_brain.py        # Brain I/O, CRM, path traversal, async context
 │   ├── test_gemini_engine.py# Model selection, fallback chain, streaming
@@ -373,16 +404,22 @@ python set_webhook.py
 ### 8. Free Tier Juggling
 **Lesson:** Different Gemini models have *separate* free tier quotas. When `gemini-3.1-pro` is exhausted, `gemini-2.0-flash` might still have quota. The fallback chain isn't just for reliability — it's a free tier optimization strategy. We use `gemma-4-31b-it` (open source) as the primary to preserve Gemini quota for heavy tasks.
 
+### 9. SOUL.md Must Be in GCS
+**Lesson:** Editing `SOUL.md` locally doesn't affect the Cloud Run agent — it reads from GCS. After updating protocols (like adding the calendar event format), you must upload to GCS. Cost us a debugging session where the agent "couldn't" create calendar events because it didn't know the protocol.
+
+### 10. Calendar Event IDs Must Be Visible
+**Lesson:** The agent can't delete or update what it can't reference. We had to include event IDs (e.g., `[abc123]`) in the calendar context so the agent could emit `<<<CALENDAR_DELETE>>>abc123<<<END_CALENDAR_DELETE>>>`. Without IDs in context, the agent would say "Done!" but nothing happened.
+
 ---
 
 ## 🔮 What's Next
 
 - [ ] **Photo/document processing** — Send a photo of a receipt, extract and log data
-- [ ] **Calendar integration** — Google Calendar sync for meeting prep
 - [ ] **Multi-user support** — Family members with separate brain files
 - [ ] **Web dashboard** — Read-only view of tasks, CRM, weekly reviews
 - [ ] **Automated inbox processing** — Agent proactively converts old inbox items to tasks
 - [ ] **Voice response** — Reply with audio using TTS, not just text
+- [ ] **Two-way calendar sync** — Events created directly in Google Calendar auto-create tasks
 
 ---
 

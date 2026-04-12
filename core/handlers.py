@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import json
 import time
 from datetime import datetime, timezone, timedelta
 
@@ -87,7 +88,68 @@ async def _convert_audio(voice_buffer: io.BytesIO) -> bytes:
     return await asyncio.to_thread(_do_convert)
 
 
-def make_handle_message(brain, gemini_engine, conversation_history: list):
+async def _get_calendar_context(calendar_client) -> str:
+    """Load calendar context if calendar is enabled."""
+    if not Config.CALENDAR_ENABLED or calendar_client is None:
+        return ""
+    try:
+        today_events = await calendar_client.get_today_events()
+        week_events = await calendar_client.get_week_events()
+        parts = []
+        parts.append(calendar_client.format_events(today_events, "TODAY'S CALENDAR"))
+        # Only add week view if there are events beyond today
+        if len(week_events) > len(today_events):
+            parts.append(calendar_client.format_events(week_events, "THIS WEEK'S CALENDAR"))
+        return "\n\n".join(parts)
+    except Exception as e:
+        logger.warning("Failed to load calendar context: {}".format(e))
+        return ""
+
+
+async def _process_calendar_actions(calendar_client, calendar_actions: list[dict]):
+    """Process calendar action blocks — create, delete, or update events."""
+    if not Config.CALENDAR_ENABLED or calendar_client is None or not calendar_actions:
+        return
+    for action_item in calendar_actions:
+        action = action_item.get("action")
+        data = action_item.get("data", "")
+        try:
+            if action == "create":
+                parsed = json.loads(data)
+                title = parsed.get("title", "Untitled")
+                start_str = parsed.get("start")
+                end_str = parsed.get("end")
+                description = parsed.get("description", "")
+                all_day = parsed.get("all_day", False)
+
+                start_time = datetime.fromisoformat(start_str) if start_str else None
+                end_time = datetime.fromisoformat(end_str) if end_str else None
+
+                if not start_time:
+                    logger.warning(f"Skipping calendar event with no start time: {title}")
+                    continue
+
+                await calendar_client.create_event(
+                    title=title, start_time=start_time, end_time=end_time,
+                    description=description, all_day=all_day,
+                )
+
+            elif action == "delete":
+                event_id = data.strip()
+                if event_id:
+                    await calendar_client.delete_event(event_id)
+
+            elif action == "update":
+                parsed = json.loads(data)
+                event_id = parsed.pop("event_id", "")
+                if event_id:
+                    await calendar_client.update_event(event_id, parsed)
+
+        except (json.JSONDecodeError, ValueError) as e:
+            logger.warning("Failed to process calendar action {}: {}".format(action, e))
+
+
+def make_handle_message(brain, gemini_engine, conversation_history: list, calendar_client=None):
     """Factory that creates a handle_message handler bound to the given brain/engine."""
 
     async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -102,9 +164,10 @@ def make_handle_message(brain, gemini_engine, conversation_history: list):
 
         msg_handle = await update.message.reply_text("🤔 *Thinking...*", parse_mode="Markdown")
 
-        # 1. Load brain context (async parallel I/O)
+        # 1. Load brain context + calendar (async parallel I/O)
         soul = brain.read_file("SOUL.md")
-        full_context = await brain.load_full_context(user_message=message)
+        cal_ctx = await _get_calendar_context(calendar_client)
+        full_context = await brain.load_full_context(user_message=message, calendar_context=cal_ctx)
         context_load_time = time.time() - start_time
 
         # 2. Get streaming response, with fallback to non-streaming on mid-stream errors
@@ -140,14 +203,16 @@ def make_handle_message(brain, gemini_engine, conversation_history: list):
             visible_response = "I've updated your brain files."
         await _safe_edit(msg_handle, visible_response)
 
-        # 5. Background: Parse and execute file operations
-        _, file_ops = parse_response(full_response)
+        # 5. Background: Parse and execute file operations + calendar actions
+        _, file_ops, calendar_actions = parse_response(full_response)
         for action, filename, content in file_ops:
             if action == "update":
                 brain.write_file(filename, content)
             elif action == "append":
                 brain.append_file(filename, content)
             logger.info(f"📝 {action}: {filename}")
+
+        await _process_calendar_actions(calendar_client, calendar_actions)
 
         # 6. Log & update history
         brain.log_interaction(message, visible_response)
@@ -165,7 +230,7 @@ def make_handle_message(brain, gemini_engine, conversation_history: list):
     return handle_message
 
 
-def make_handle_voice(brain, gemini_engine, conversation_history: list):
+def make_handle_voice(brain, gemini_engine, conversation_history: list, calendar_client=None):
     """Factory that creates a handle_voice handler bound to the given brain/engine."""
 
     async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -186,9 +251,10 @@ def make_handle_voice(brain, gemini_engine, conversation_history: list):
             # 2. Convert audio in a thread (non-blocking)
             mp3_data = await _convert_audio(voice_buffer)
 
-            # 3. Load brain context (parallel I/O)
+            # 3. Load brain context + calendar (parallel I/O)
             soul = brain.read_file("SOUL.md")
-            full_context = await brain.load_full_context(user_message="[voice note]")
+            cal_ctx = await _get_calendar_context(calendar_client)
+            full_context = await brain.load_full_context(user_message="[voice note]", calendar_context=cal_ctx)
             context_load_time = time.time() - start_time
 
             # 4. Get streaming response, with fallback to non-streaming
@@ -226,14 +292,16 @@ def make_handle_voice(brain, gemini_engine, conversation_history: list):
                 visible_response = "I've updated your brain files."
             await _safe_edit(msg_handle, visible_response)
 
-            # 7. File operations
-            _, file_ops = parse_response(full_response)
+            # 7. File operations + calendar actions
+            _, file_ops, calendar_actions = parse_response(full_response)
             for action, filename, content in file_ops:
                 if action == "update":
                     brain.write_file(filename, content)
                 elif action == "append":
                     brain.append_file(filename, content)
                 logger.info(f"📝 {action}: {filename}")
+
+            await _process_calendar_actions(calendar_client, calendar_actions)
 
             # 8. Memory & history
             brain.log_interaction("[Voice Note]", visible_response)
@@ -251,7 +319,7 @@ def make_handle_voice(brain, gemini_engine, conversation_history: list):
     return handle_voice
 
 
-def make_commands(brain, gemini_engine, conversation_history: list):
+def make_commands(brain, gemini_engine, conversation_history: list, calendar_client=None):
     """Create all slash command handlers bound to the given brain/engine."""
 
     async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -289,13 +357,14 @@ def make_commands(brain, gemini_engine, conversation_history: list):
     async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.chat.send_action("typing")
         soul = brain.read_file("SOUL.md")
-        full_context = await brain.load_full_context(user_message="briefing summary today")
+        cal_ctx = await _get_calendar_context(calendar_client)
+        full_context = await brain.load_full_context(user_message="briefing summary today", calendar_context=cal_ctx)
         raw = await gemini_engine.ask(
             system_instruction=soul,
             full_context=full_context,
-            user_message="Give me my daily briefing. What's on my plate today? Any overdue tasks? Any meetings to prep for?",
+            user_message="Give me my daily briefing. What's on my plate today? Any overdue tasks? Any meetings to prep for? Include calendar events.",
         )
-        reply, file_ops = parse_response(raw)
+        reply, file_ops, calendar_events = parse_response(raw)
         for action, filename, content in file_ops:
             if action == "update":
                 brain.write_file(filename, content)
@@ -328,10 +397,12 @@ def make_commands(brain, gemini_engine, conversation_history: list):
         await update.message.reply_text("🔄 Chat context cleared. Fresh start.")
 
     async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        cal_status = "📅 Calendar: ON" if Config.CALENDAR_ENABLED and calendar_client else "📅 Calendar: OFF"
         await update.message.reply_text(
             f"🟢 *Agent Online*\n"
             f"💬 Context: {len(conversation_history)} messages\n"
             f"🧠 Model: {Config.GEMINI_FLASH_MODEL}\n"
+            f"{cal_status}\n"
             f"🕐 {datetime.now(IST).strftime('%I:%M %p IST')}",
             parse_mode="Markdown",
         )
@@ -343,6 +414,22 @@ def make_commands(brain, gemini_engine, conversation_history: list):
         except Exception:
             await update.message.reply_text(soul[:4000])
 
+    async def cmd_calendar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not Config.CALENDAR_ENABLED or calendar_client is None:
+            await update.message.reply_text("📅 Calendar integration is not enabled. Set CALENDAR_ENABLED=true in .env")
+            return
+        await update.message.chat.send_action("typing")
+        try:
+            week_events = await calendar_client.get_week_events()
+            formatted = calendar_client.format_events(week_events, "THIS WEEK'S CALENDAR")
+            try:
+                await update.message.reply_text(formatted[:4000], parse_mode="Markdown")
+            except Exception:
+                await update.message.reply_text(formatted[:4000])
+        except Exception as e:
+            logger.error("Calendar command failed: {}".format(e))
+            await update.message.reply_text("⚠️ Couldn't fetch calendar events. Please try again.")
+
     return {
         "start": cmd_start,
         "help": cmd_help,
@@ -352,6 +439,7 @@ def make_commands(brain, gemini_engine, conversation_history: list):
         "reset": cmd_reset,
         "status": cmd_status,
         "soul": cmd_soul,
+        "calendar": cmd_calendar,
     }
 
 

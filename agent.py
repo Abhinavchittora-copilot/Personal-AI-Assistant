@@ -43,10 +43,17 @@ gemini_engine = GeminiEngine()
 conversation_history: list[dict] = []
 owner_filter = OwnerFilter()
 
-# Create handlers bound to our brain/engine
-handle_message = make_handle_message(brain, gemini_engine, conversation_history)
-handle_voice = make_handle_voice(brain, gemini_engine, conversation_history)
-commands = make_commands(brain, gemini_engine, conversation_history)
+# Calendar (optional)
+calendar_client = None
+if Config.CALENDAR_ENABLED:
+    from core.calendar import CalendarClient
+    calendar_client = CalendarClient()
+    logger.info("📅 Calendar integration enabled")
+
+# Create handlers bound to our brain/engine/calendar
+handle_message = make_handle_message(brain, gemini_engine, conversation_history, calendar_client)
+handle_voice = make_handle_voice(brain, gemini_engine, conversation_history, calendar_client)
+commands = make_commands(brain, gemini_engine, conversation_history, calendar_client)
 
 # Re-export for scheduler.py
 from core.parser import parse_response  # noqa: E402, F401

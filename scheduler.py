@@ -18,15 +18,17 @@ IST = timezone(timedelta(hours=5, minutes=30))
 _brain = None
 _gemini = None
 _bot = None
+_calendar = None
 
 
 def _init_components(app):
     """Initialize brain and gemini from agent.py."""
-    global _brain, _gemini, _bot
-    from agent import brain, gemini_engine
+    global _brain, _gemini, _bot, _calendar
+    from agent import brain, gemini_engine, calendar_client
     _brain = brain
     _gemini = gemini_engine
     _bot = app.bot
+    _calendar = calendar_client
 
 
 async def _send(text: str):
@@ -46,11 +48,24 @@ async def _send(text: str):
 
 
 async def morning_briefing():
-    """Morning briefing — today's agenda, overdue items, meeting prep."""
+    """Morning briefing — today's agenda, overdue items, meeting prep, calendar."""
     logger.info("⏰ Running morning briefing")
 
     soul = _brain.read_file("SOUL.md")
-    context = await _brain.load_full_context()
+
+    # Load calendar context if available
+    cal_ctx = ""
+    if Config.CALENDAR_ENABLED and _calendar:
+        try:
+            today_events = await _calendar.get_today_events()
+            week_events = await _calendar.get_week_events()
+            cal_ctx = _calendar.format_events(today_events, "TODAY'S CALENDAR")
+            if len(week_events) > len(today_events):
+                cal_ctx += "\n\n" + _calendar.format_events(week_events, "REST OF WEEK")
+        except Exception as e:
+            logger.warning(f"Calendar unavailable for morning briefing: {e}")
+
+    context = await _brain.load_full_context(calendar_context=cal_ctx)
 
     raw = await _gemini.ask(
         system_instruction=soul,
@@ -59,13 +74,13 @@ async def morning_briefing():
             "It's morning. Generate my daily briefing:\n"
             "1. What tasks are due today?\n"
             "2. Any overdue tasks?\n"
-            "3. Any client meetings to prep for? (check CRM files)\n"
+            "3. What meetings do I have today? (check calendar AND CRM files for prep)\n"
             "4. A short motivational note based on yesterday's progress.\n"
             "Keep it concise and mobile-friendly."
         ),
     )
 
-    reply, file_ops = parse_response(raw)
+    reply, file_ops, _ = parse_response(raw)
     for action, filename, content in file_ops:
         if action == "update": _brain.write_file(filename, content)
         elif action == "append": _brain.append_file(filename, content)
@@ -100,7 +115,7 @@ async def evening_review():
         ),
     )
 
-    reply, file_ops = parse_response(raw)
+    reply, file_ops, _ = parse_response(raw)
     for action, filename, content in file_ops:
         if action == "update": _brain.write_file(filename, content)
         elif action == "append": _brain.append_file(filename, content)
@@ -131,7 +146,7 @@ async def overdue_check():
             ),
         )
 
-        reply, _ = parse_response(raw)
+        reply, _, _ = parse_response(raw)
         if "NO_OVERDUE" not in reply:
             await _send(f"⚠️ {reply}")
 
@@ -160,13 +175,69 @@ async def weekly_review():
         ),
     )
 
-    reply, file_ops = parse_response(raw)
+    reply, file_ops, _ = parse_response(raw)
     for action, filename, content in file_ops:
         if action == "update": _brain.write_file(filename, content)
         elif action == "append": _brain.append_file(filename, content)
 
     _brain.log_interaction("[AUTO: Weekly Review]", reply)
     await _send(f"📊 *Weekly Review*\n\n{reply}")
+
+
+async def meeting_prep():
+    """Check for meetings starting in the next 30 minutes and send prep briefs."""
+    if not Config.CALENDAR_ENABLED or _calendar is None:
+        return
+
+    try:
+        now = datetime.now(IST)
+        window_start = now
+        window_end = now + timedelta(minutes=Config.MEETING_PREP_MINUTES + 5)
+
+        events = await _calendar.get_events(window_start, window_end)
+        if not events:
+            return
+
+        for event in events:
+            start_str = event["start"].get("dateTime")
+            if not start_str:
+                continue  # Skip all-day events
+
+            event_start = datetime.fromisoformat(start_str)
+            mins_until = (event_start - now).total_seconds() / 60
+
+            # Only send prep for meetings 25-35 minutes away (avoids re-sends)
+            if not (25 <= mins_until <= 35):
+                continue
+
+            summary = event.get("summary", "Untitled meeting")
+            attendees = event.get("attendees", [])
+            names = [a.get("displayName", a.get("email", "")) for a in attendees if not a.get("self")]
+
+            logger.info(f"📌 Meeting prep triggered for: {summary} in {mins_until:.0f} min")
+
+            soul = _brain.read_file("SOUL.md")
+            context = await _brain.load_full_context(user_message=f"meeting prep {summary} {' '.join(names)}")
+
+            attendee_info = f" with {', '.join(names)}" if names else ""
+            raw = await _gemini.ask(
+                system_instruction=soul,
+                full_context=context,
+                user_message=(
+                    f"I have a meeting in {mins_until:.0f} minutes: \"{summary}\"{attendee_info}.\n"
+                    f"Give me a quick prep brief:\n"
+                    f"1. Key context about the attendee(s) from CRM (if available)\n"
+                    f"2. 3-4 talking points or questions to raise\n"
+                    f"3. Any relevant pending tasks or action items\n"
+                    f"Keep it short and mobile-friendly."
+                ),
+            )
+
+            reply, _, _ = parse_response(raw)
+            await _send(f"📌 *Meeting in {mins_until:.0f} min: {summary}*\n\n{reply}")
+
+    except Exception as e:
+        logger.error(f"Meeting prep check failed: {e}")
 
 
 # ═══════════════════════════════════════════════════════════
@@ -214,6 +285,17 @@ def start_scheduler(app):
         name="Weekly Review",
         replace_existing=True,
     )
+
+    # Meeting prep check (every 15 minutes during work hours)
+    if Config.CALENDAR_ENABLED:
+        from apscheduler.triggers.interval import IntervalTrigger
+        scheduler.add_job(
+            meeting_prep,
+            IntervalTrigger(minutes=15, timezone=Config.TIMEZONE),
+            id="meeting_prep",
+            name="Meeting Prep Check",
+            replace_existing=True,
+        )
 
     scheduler.start()
     logger.info(f"⏰ Scheduler started with {len(scheduler.get_jobs())} jobs")

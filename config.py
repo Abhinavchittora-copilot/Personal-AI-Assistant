@@ -30,6 +30,12 @@ class Config:
     BOT_MODE: str = os.getenv("BOT_MODE", "polling")
     LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO")
 
+    # Google Calendar
+    CALENDAR_ENABLED: bool = os.getenv("CALENDAR_ENABLED", "false").lower() == "true"
+    GOOGLE_CREDENTIALS_FILE: str = os.getenv("GOOGLE_CREDENTIALS_FILE", "./credentials.json")
+    CALENDAR_ID: str = os.getenv("CALENDAR_ID", "primary")
+    MEETING_PREP_MINUTES: int = int(os.getenv("MEETING_PREP_MINUTES", "30"))
+
     @classmethod
     def validate(cls) -> list[str]:
         errors = []

@@ -157,10 +157,17 @@ gemini_engine = GeminiEngine()
 conversation_history: list[dict] = []
 owner_filter = OwnerFilter()
 
-# Build handlers from shared core (now with streaming!)
-handle_message = make_handle_message(brain, gemini_engine, conversation_history)
-handle_voice = make_handle_voice(brain, gemini_engine, conversation_history)
-commands = make_commands(brain, gemini_engine, conversation_history)
+# Calendar (optional, with GCS token storage)
+calendar_client = None
+if Config.CALENDAR_ENABLED:
+    from core.calendar import CalendarClient
+    calendar_client = CalendarClient(gcs_brain=brain)
+    logger.info("📅 Calendar integration enabled (GCS token storage)")
+
+# Build handlers from shared core
+handle_message = make_handle_message(brain, gemini_engine, conversation_history, calendar_client)
+handle_voice = make_handle_voice(brain, gemini_engine, conversation_history, calendar_client)
+commands = make_commands(brain, gemini_engine, conversation_history, calendar_client)
 
 # Telegram bot
 telegram_bot = Bot(token=Config.TELEGRAM_BOT_TOKEN)
@@ -242,18 +249,31 @@ async def cron_morning(request: Request):
 
     logger.info("⏰ Cron: Morning Briefing")
     soul = brain.read_file("SOUL.md")
-    ctx = await brain.load_full_context(user_message="briefing summary today")
+
+    # Load calendar context if available
+    cal_ctx = ""
+    if Config.CALENDAR_ENABLED and calendar_client:
+        try:
+            today_events = await calendar_client.get_today_events()
+            week_events = await calendar_client.get_week_events()
+            cal_ctx = calendar_client.format_events(today_events, "TODAY'S CALENDAR")
+            if len(week_events) > len(today_events):
+                cal_ctx += "\n\n" + calendar_client.format_events(week_events, "REST OF WEEK")
+        except Exception as e:
+            logger.warning(f"Calendar unavailable for cron morning: {e}")
+
+    ctx = await brain.load_full_context(user_message="briefing summary today", calendar_context=cal_ctx)
     raw = await gemini_engine.ask(
         system_instruction=soul,
         full_context=ctx,
         user_message=(
             "It's morning. Generate my daily briefing:\n"
             "1. Tasks due today?\n2. Overdue tasks?\n"
-            "3. Client meetings to prep for?\n4. Short motivational note.\n"
+            "3. What meetings do I have today? (check calendar AND CRM)\n4. Short motivational note.\n"
             "Keep it concise and mobile-friendly."
         ),
     )
-    reply, file_ops = parse_response(raw)
+    reply, file_ops, _ = parse_response(raw)
     for action, filename, content in file_ops:
         if action == "update":
             brain.write_file(filename, content)
@@ -289,7 +309,7 @@ async def cron_evening(request: Request):
             f"4. Brief motivational close.\nKeep it mobile-friendly."
         ),
     )
-    reply, file_ops = parse_response(raw)
+    reply, file_ops, _ = parse_response(raw)
     for action, filename, content in file_ops:
         if action == "update":
             brain.write_file(filename, content)
@@ -325,7 +345,7 @@ async def cron_weekly(request: Request):
             "Also output as FILE_UPDATE to WEEKLY_REVIEW.md."
         ),
     )
-    reply, file_ops = parse_response(raw)
+    reply, file_ops, _ = parse_response(raw)
     for action, filename, content in file_ops:
         if action == "update":
             brain.write_file(filename, content)

@@ -1,6 +1,8 @@
 # Secrets — NEVER commit these
 .env
 *.env
+credentials.json
+token.pickle
 
 # Python
 __pycache__/
